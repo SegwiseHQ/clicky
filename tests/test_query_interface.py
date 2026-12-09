@@ -35,12 +35,12 @@ sys.modules["icon_manager"] = MagicMock()
 
 import components.query_interface as qi_mod  # noqa: E402
 from components.query_interface import QueryTabState, TabbedQueryInterface  # noqa: E402
+from query_results import QueryPreview, StoredQueryResult  # noqa: E402
 
 # Force real values on the imported module
 qi_mod.DEFAULT_TAB_LABEL = "Query"
 qi_mod.MAX_CELL_LENGTH = 300
 qi_mod.MAX_QUERY_TABS = 10
-qi_mod.MAX_ROWS_LIMIT = 1000
 qi_mod.QUERY_INPUT_HEIGHT = 150
 qi_mod.RESULT_PAGE_SIZE = 100
 qi_mod.RESULT_ROWS_PER_FRAME = 20
@@ -541,6 +541,8 @@ class TestUpdateResize(unittest.TestCase):
 class TestQueryPerformanceHelpers(unittest.TestCase):
     """Regression coverage for query request and result-size optimizations."""
 
+    @patch("query_results.MAX_ROWS_LIMIT", 1000)
+    @patch("query_results.RESULT_PAGE_SIZE", 100)
     def test_execute_query_reuses_result_column_types(self):
         iface = _make_interface()
         uint_type = MagicMock()
@@ -550,17 +552,52 @@ class TestQueryPerformanceHelpers(unittest.TestCase):
         result = MagicMock(
             column_names=("id", "name"),
             column_types=(uint_type, string_type),
+            source=None,
+            result_rows=[(1, "one")],
         )
         iface.connection_pool.execute_query.return_value = result
 
-        payload = iface._execute_query_task(3, "SELECT id, name FROM events")
+        token = object()
+        payload = iface._execute_query_task(3, "SELECT id, name FROM events", token)
 
-        self.assertIs(payload[0], result)
-        self.assertEqual(payload[1], {"id": "UInt64", "name": "String"})
+        self.assertEqual(
+            payload.preview.column_types, {"id": "UInt64", "name": "String"}
+        )
+        self.assertEqual(payload.preview.rows, ((1, "one"),))
         iface.connection_pool.execute_query.assert_called_once_with(
-            3, "SELECT id, name FROM events"
+            3, "SELECT id, name FROM events", token=token, streaming=True
         )
         iface.db_manager.get_table_columns.assert_not_called()
+
+    @_patch("configure_item")
+    @_patch("does_item_exist", return_value=True)
+    def test_first_page_precedes_export_and_completion_keeps_the_grid(
+        self, _exists, configure
+    ):
+        iface = _make_interface()
+        state = _make_state()
+        state.query_running = True
+        iface._tabs[0] = state
+        token = object()
+        first_page = QueryPreview(("id",), {"id": "UInt64"}, ((1,),))
+        result = StoredQueryResult(
+            QueryPreview(("id",), {"id": "UInt64"}, ((1,), (2,))), 2
+        )
+
+        with (
+            patch.object(iface, "_render_result_page") as render,
+            patch.object(iface, "_update_result_pager") as update,
+        ):
+            iface._on_query_preview(0, first_page, token)
+            assert state.preview is first_page and state.query_result is None
+            assert state.query_running
+            configure.assert_not_called()
+            iface._on_query_done(0, result, token)
+
+        render.assert_called_once_with(0)
+        update.assert_called_once_with(state)
+        configure.assert_called_once_with(state.save_btn_tag, show=True)
+        assert state.query_result is result and not state.query_running
 
     def test_default_limit_applies_to_cte_select(self):
         query = "WITH recent AS (SELECT * FROM events) SELECT * FROM recent"
@@ -589,18 +626,21 @@ class TestQueryPerformanceHelpers(unittest.TestCase):
 
         self.assertTrue(add_table.call_args.kwargs["clipper"])
 
+    @_patch("set_value")
+    @_patch("configure_item")
     @_patch("add_text")
     @_patch("add_button")
     @_patch("add_group")
     @_patch("does_item_exist", return_value=False)
     def test_result_page_caps_display_and_keeps_full_export(
-        self, _exists, _add_group, _add_button, add_text
+        self, _exists, _add_group, _add_button, _add_text, _configure, set_value
     ):
         iface = _make_interface(theme_manager=None, async_worker=MagicMock())
         state = _make_state(tab_id=2)
-        state.last_query_results = [(i,) for i in range(1500)]
-        state.last_column_names = ("id",)
-        state.last_column_types = {"id": "UInt64"}
+        state.preview = QueryPreview(
+            ("id",), {"id": "UInt64"}, tuple((i,) for i in range(1000))
+        )
+        state.query_result = StoredQueryResult(state.preview, 1500)
         iface._tabs[2] = state
 
         with (
@@ -610,11 +650,10 @@ class TestQueryPerformanceHelpers(unittest.TestCase):
         ):
             iface._render_result_page(2)
 
-        self.assertEqual(len(state.last_query_results), 1500)
+        self.assertEqual(len(state.preview.rows), 1000)
         queued_rows = queue_chunk.call_args.args[2]
         self.assertEqual(len(queued_rows), qi_mod.RESULT_PAGE_SIZE)
-        self.assertEqual(queue_chunk.call_args.args[-2:], (1500, 1000))
-        warning = [call.args[0] for call in add_text.call_args_list if call.args]
+        warning = [call.args[1] for call in set_value.call_args_list]
         self.assertTrue(any("capped at 1,000 of 1,500" in text for text in warning))
 
     @_patch("add_input_text")
@@ -631,7 +670,7 @@ class TestQueryPerformanceHelpers(unittest.TestCase):
         iface._tabs[1] = state
         rows = [(1, "a"), (2, "b")]
 
-        iface._render_result_rows_chunk(1, 3, rows, 0, 0, 2, 2)
+        iface._render_result_rows_chunk(1, 3, rows, 0, 0)
 
         self.assertEqual(add_selectable.call_count, 4)
         add_input_text.assert_not_called()
@@ -646,7 +685,7 @@ class TestQueryPerformanceHelpers(unittest.TestCase):
         state.render_generation = 4
         iface._tabs[1] = state
 
-        iface._render_result_rows_chunk(1, 3, [(1,)], 0, 0, 1, 1)
+        iface._render_result_rows_chunk(1, 3, [(1,)], 0, 0)
 
         add_selectable.assert_not_called()
 

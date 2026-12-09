@@ -1,7 +1,6 @@
 """Query interface component for ClickHouse Client."""
 
 import datetime
-import json
 import logging
 import os
 import re
@@ -16,14 +15,13 @@ from config import (
     DEFAULT_TAB_LABEL,
     MAX_CELL_LENGTH,
     MAX_QUERY_TABS,
-    MAX_ROWS_LIMIT,
     QUERY_INPUT_HEIGHT,
     RESULT_PAGE_SIZE,
     RESULT_ROWS_PER_FRAME,
 )
 from database import ConnectionPool, DatabaseManager
 from icon_manager import icon_manager
-from utils import get_result_column_types
+from query_results import QueryPreview, StoredQueryResult, collect_query_result
 
 logger = logging.getLogger(__name__)
 
@@ -54,9 +52,8 @@ class QueryTabState:
     current_result_group_tag: str | None = None
     current_table_tag: str | None = None
     table_counter: int = 0
-    last_query_results: list | None = None
-    last_column_names: list | None = None
-    last_column_types: dict | None = None
+    preview: QueryPreview | None = None
+    query_result: StoredQueryResult | None = None
     result_page_index: int = 0
     render_generation: int = 0
     loading_indicator: str | None = None
@@ -419,7 +416,13 @@ class TabbedQueryInterface:
         state = self._tabs.pop(tab_id, None)
         if state is None:
             return
-        for tag in (f"tab_ctx_{tab_id}", f"rename_modal_{tab_id}"):
+        if self.async_worker:
+            self.async_worker.cancel_pending(("query", tab_id))
+        for tag in (
+            f"tab_ctx_{tab_id}",
+            f"rename_modal_{tab_id}",
+            f"json_save_file_dialog_{tab_id}",
+        ):
             if does_item_exist(tag):
                 delete_item(tag)
         if does_item_exist(state.tab_tag):
@@ -453,88 +456,116 @@ class TabbedQueryInterface:
                 self.status_callback("Query is empty", True)
             return
 
+        try:
+            token = self.connection_pool.prepare_query(tab_id)
+        except RuntimeError:
+            if self.status_callback:
+                self.status_callback("Not connected to database", True)
+            return
+
         original_query = query
         query = self._add_default_limit(query)
         if query != original_query and self.status_callback:
             self.status_callback("Added default LIMIT 100 to query", False)
 
-        self._show_loading(state)
+        state.preview = None
+        state.query_result = None
+        state.result_page_index = 0
         state.query_running = True
+        if does_item_exist(state.save_btn_tag):
+            configure_item(state.save_btn_tag, show=False)
+        self._show_loading(state)
 
-        q = query
         if self.async_worker:
             self.async_worker.run_async(
-                task=lambda: self._execute_query_task(tab_id, q),
-                on_done=lambda payload: self._on_query_done(tab_id, payload),
+                task=lambda: self._execute_query_task(tab_id, query, token),
+                on_done=lambda payload: self._on_query_done(tab_id, payload, token),
                 on_error=lambda e: self._on_query_error(tab_id, e),
+                key=("query", tab_id),
             )
         else:
             try:
-                result = self._execute_query_task(tab_id, q)
-                self._on_query_done(tab_id, result)
+                result = self._execute_query_task(tab_id, query, token)
+                self._on_query_done(tab_id, result, token)
             except Exception as e:
                 self._on_query_error(tab_id, e)
 
-    def _execute_query_task(self, tab_id: int, query: str):
-        """Background thread: execute a query and reuse its returned metadata."""
-        result = self.connection_pool.execute_query(tab_id, query)
-        return result, get_result_column_types(result)
+    def _execute_query_task(self, tab_id: int, query: str, token: object):
+        """Read result blocks in the worker and deliver the first page separately."""
 
-    def _on_query_done(self, tab_id: int, payload):
+        def publish(preview):
+            if self.async_worker:
+                self.async_worker.post_ui(
+                    lambda: self._on_query_preview(tab_id, preview, token)
+                )
+            else:
+                self._on_query_preview(tab_id, preview, token)
+
+        def check_current():
+            if not self.connection_pool.is_current(tab_id, token):
+                raise RuntimeError("The connection changed. Run the query again.")
+
+        result = self.connection_pool.execute_query(
+            tab_id, query, token=token, streaming=True
+        )
+        return collect_query_result(result, publish, check_current)
+
+    def _on_query_preview(self, tab_id: int, preview: QueryPreview, token: object):
+        state = self._tabs.get(tab_id)
+        if state is None or not self.connection_pool.is_current(tab_id, token):
+            return
+        state.preview = preview
+        self._render_result_page(tab_id)
+
+    def _on_query_done(self, tab_id: int, result: StoredQueryResult, token: object):
         """Main-thread callback when query completes successfully."""
         state = self._tabs.get(tab_id)
         if state is None:
             return
-
-        state.query_running = False
-        result, column_types = payload
-
-        self._update_loading_message(state, "Processing results...")
-
-        if not result.result_rows:
-            self._hide_loading(state)
-            state.last_query_results = None
-            state.last_column_names = None
-            state.last_column_types = None
-            state.result_page_index = 0
-            if does_item_exist(state.save_btn_tag):
-                configure_item(state.save_btn_tag, show=False)
-            if self.status_callback:
-                self.status_callback("Query executed successfully (no results)", False)
+        if not self.connection_pool.is_current(tab_id, token):
+            self._on_query_error(
+                tab_id, RuntimeError("The connection changed. Run the query again.")
+            )
             return
 
-        column_names = result.column_names
-        rows = result.result_rows
-        state.last_query_results = rows
-        state.last_column_names = column_names
-        state.last_column_types = column_types
-        state.result_page_index = 0
+        if not result.row_count:
+            self._hide_loading(state)
+            if self.status_callback:
+                self.status_callback("Query executed successfully (no results)", False)
+            state.query_running = False
+            return
 
+        preview_visible = state.preview is not None
+        state.preview = result.preview
+        state.query_result = result
         if does_item_exist(state.save_btn_tag):
             configure_item(state.save_btn_tag, show=True)
 
-        visible_rows = min(len(rows), MAX_ROWS_LIMIT)
-        self._update_loading_message(
-            state,
-            f"Preparing {visible_rows} display rows...",
-        )
-        self._render_result_page(tab_id)
+        if preview_visible:
+            self._update_result_pager(state)
+        else:
+            self._render_result_page(tab_id)
+        if self.status_callback:
+            self.status_callback(
+                f"Query complete. Received {result.row_count:,} rows.", False
+            )
+        state.query_running = False
 
     def _on_query_error(self, tab_id: int, e: Exception):
         """Main-thread callback when query raises an exception."""
         state = self._tabs.get(tab_id)
         if state is None:
             return
-        state.query_running = False
         self._hide_loading(state)
-        state.last_query_results = None
-        state.last_column_names = None
-        state.last_column_types = None
+        self._clear_current_results(state)
+        state.preview = None
+        state.query_result = None
         state.result_page_index = 0
         if does_item_exist(state.save_btn_tag):
             configure_item(state.save_btn_tag, show=False)
         if self.status_callback:
             self.status_callback(f"Query failed: {str(e)}", True)
+        state.query_running = False
 
     # ------------------------------------------------------------------
     # Table setup
@@ -615,16 +646,16 @@ class TabbedQueryInterface:
     def _render_result_page(self, tab_id: int) -> None:
         """Create one bounded page and enqueue its rows in small frame chunks."""
         state = self._tabs.get(tab_id)
-        if state is None or not state.last_query_results or not state.last_column_names:
+        if state is None or state.preview is None:
             return
 
-        total_rows = len(state.last_query_results)
-        display_rows = min(total_rows, MAX_ROWS_LIMIT)
+        preview = state.preview
+        display_rows = len(preview.rows)
         page_count = max(1, (display_rows + RESULT_PAGE_SIZE - 1) // RESULT_PAGE_SIZE)
         state.result_page_index = max(0, min(state.result_page_index, page_count - 1))
         page_start = state.result_page_index * RESULT_PAGE_SIZE
         page_end = min(page_start + RESULT_PAGE_SIZE, display_rows)
-        page_rows = state.last_query_results[page_start:page_end]
+        page_rows = preview.rows[page_start:page_end]
 
         state.render_generation += 1
         generation = state.render_generation
@@ -638,8 +669,8 @@ class TabbedQueryInterface:
         add_group(tag=pager_tag, parent=result_group_tag, horizontal=True)
         state.current_result_group_tag = result_group_tag
 
-        previous_tag = f"query_result_previous_{tab_id}_{next_counter}"
-        next_tag = f"query_result_next_{tab_id}_{next_counter}"
+        previous_tag = f"{pager_tag}_previous"
+        next_tag = f"{pager_tag}_next"
         add_button(
             label="Previous",
             tag=previous_tag,
@@ -647,10 +678,7 @@ class TabbedQueryInterface:
             enabled=state.result_page_index > 0,
             callback=lambda s, d: self._change_result_page(tab_id, -1),
         )
-        add_text(
-            f"Rows {page_start + 1}-{page_end} of {display_rows}",
-            parent=pager_tag,
-        )
+        add_text(tag=f"{pager_tag}_range", parent=pager_tag)
         add_button(
             label="Next",
             tag=next_tag,
@@ -658,12 +686,9 @@ class TabbedQueryInterface:
             enabled=state.result_page_index + 1 < page_count,
             callback=lambda s, d: self._change_result_page(tab_id, 1),
         )
-        if total_rows > display_rows:
-            add_text(
-                f"Display capped at {display_rows:,} of {total_rows:,} returned rows; export still includes all rows.",
-                parent=result_group_tag,
-                color=(255, 193, 7),
-            )
+        add_text(
+            tag=f"{pager_tag}_status", parent=result_group_tag, color=(255, 193, 7)
+        )
 
         if self.theme_manager:
             button_theme = self.theme_manager.get_theme("button_secondary")
@@ -672,19 +697,31 @@ class TabbedQueryInterface:
 
         self._setup_results_table(
             state,
-            state.last_column_names,
-            state.last_column_types,
+            preview.column_names,
+            preview.column_types,
             parent=result_group_tag,
         )
-        self._queue_result_rows_chunk(
-            tab_id,
-            generation,
-            page_rows,
-            page_start,
-            0,
-            total_rows,
-            display_rows,
+        self._update_result_pager(state)
+        self._queue_result_rows_chunk(tab_id, generation, page_rows, page_start, 0)
+
+    def _update_result_pager(self, state: QueryTabState) -> None:
+        """Refresh counts and paging controls without replacing the first page."""
+        pager_tag = f"query_result_pager_{state.tab_id}_{state.table_counter}"
+        shown = len(state.preview.rows)
+        page_start = state.result_page_index * RESULT_PAGE_SIZE
+        page_end = min(page_start + RESULT_PAGE_SIZE, shown)
+        configure_item(f"{pager_tag}_next", enabled=page_end < shown)
+        set_value(
+            f"{pager_tag}_range", f"Rows {page_start + 1:,}–{page_end:,} of {shown:,}"
         )
+        message = "Receiving results…" if state.query_result is None else ""
+        if state.query_result and state.query_result.row_count > shown:
+            message = (
+                f"Display capped at {shown:,} of {state.query_result.row_count:,} returned rows. "
+                "Export includes all rows."
+            )
+        set_value(f"{pager_tag}_status", message)
+        configure_item(f"{pager_tag}_status", show=bool(message))
 
     def _change_result_page(self, tab_id: int, delta: int) -> None:
         state = self._tabs.get(tab_id)
@@ -700,18 +737,10 @@ class TabbedQueryInterface:
         rows,
         page_start: int,
         chunk_start: int,
-        total_rows: int,
-        display_rows: int,
     ) -> None:
         def callback():
             self._render_result_rows_chunk(
-                tab_id,
-                generation,
-                rows,
-                page_start,
-                chunk_start,
-                total_rows,
-                display_rows,
+                tab_id, generation, rows, page_start, chunk_start
             )
 
         if self.async_worker:
@@ -726,8 +755,6 @@ class TabbedQueryInterface:
         rows,
         page_start: int,
         chunk_start: int,
-        total_rows: int,
-        display_rows: int,
     ) -> None:
         """Append a small result-row chunk, then yield to a later frame."""
         state = self._tabs.get(tab_id)
@@ -758,26 +785,7 @@ class TabbedQueryInterface:
 
         if chunk_end < len(rows):
             self._queue_result_rows_chunk(
-                tab_id,
-                generation,
-                rows,
-                page_start,
-                chunk_end,
-                total_rows,
-                display_rows,
-            )
-            return
-
-        if self.status_callback:
-            range_end = page_start + len(rows)
-            capped_suffix = (
-                f" Display capped at {display_rows:,}; export includes all rows."
-                if total_rows > display_rows
-                else ""
-            )
-            self.status_callback(
-                f"Query executed successfully. Showing rows {page_start + 1}-{range_end} of {display_rows:,}. Click a cell to copy.{capped_suffix}",
-                False,
+                tab_id, generation, rows, page_start, chunk_end
             )
 
     def _copy_query_cell(self, sender, app_data, user_data) -> None:
@@ -833,17 +841,6 @@ class TabbedQueryInterface:
             state.loading_indicator = None
             state.loading_animation_running = False
 
-    def _update_loading_message(self, state: QueryTabState, message: str):
-        try:
-            if (
-                state.loading_indicator
-                and state.loading_animation_running
-                and does_item_exist(f"{state.loading_indicator}_text")
-            ):
-                set_value(f"{state.loading_indicator}_text", f"⏳ {message}")
-        except Exception as e:
-            logger.debug("Error updating loading message: %s", e, exc_info=True)
-
     def _hide_loading(self, state: QueryTabState):
         state.loading_animation_running = False
         if state.loading_indicator:
@@ -862,13 +859,14 @@ class TabbedQueryInterface:
         state = self._tabs.get(tab_id)
         if state is None:
             return
-        if not state.last_query_results or not state.last_column_names:
+        if state.query_result is None:
             if self.status_callback:
                 self.status_callback("No query results to save", True)
             return
         self._show_save_file_dialog(state)
 
     def _show_save_file_dialog(self, state: QueryTabState):
+        result = state.query_result
         timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
         default_filename = f"query_results_{timestamp}.json"
         home_dir = os.path.expanduser("~")
@@ -887,7 +885,8 @@ class TabbedQueryInterface:
         with file_dialog(
             directory_selector=False,
             show=True,
-            callback=lambda s, d: self._save_file_dialog_callback(s, d, state),
+            callback=lambda s, d: self._save_file_dialog_callback(s, d, result),
+            cancel_callback=lambda s, d: self._save_file_dialog_callback(s, {}, result),
             tag=dialog_tag,
             width=700,
             height=400,
@@ -897,46 +896,42 @@ class TabbedQueryInterface:
             add_file_extension("JSON files (*.json){.json}", color=(0, 255, 0, 255))
             add_file_extension("All files (*.*){.*}", color=(255, 255, 255, 255))
 
-    def _save_file_dialog_callback(self, sender, app_data, state: QueryTabState):
-        try:
-            file_path = app_data["file_path_name"]
-            if not file_path:
-                if self.status_callback:
-                    self.status_callback("Save cancelled by user", False)
-                return
-            if not file_path.lower().endswith(".json"):
-                file_path += ".json"
-            json_data = self._convert_results_to_json(state)
-            with open(file_path, "w", encoding="utf-8") as f:
-                json.dump(json_data, f, indent=2, ensure_ascii=False, default=str)
+    def _save_file_dialog_callback(self, sender, app_data, result: StoredQueryResult):
+        if does_item_exist(sender):
+            delete_item(sender)
+        file_path = app_data.get("file_path_name")
+        if not file_path:
+            if self.status_callback:
+                self.status_callback("Save cancelled by user", False)
+            return
+        if not file_path.lower().endswith(".json"):
+            file_path += ".json"
+
+        def saved(_):
             if self.status_callback:
                 self.status_callback(
-                    f"Query results saved to {file_path} ({len(json_data)} rows)",
+                    f"Query results saved to {file_path} ({result.row_count:,} rows)",
                     False,
                 )
-        except Exception as e:
-            if self.status_callback:
-                self.status_callback(f"Error saving JSON file: {str(e)}", True)
 
-    def _convert_results_to_json(self, state: QueryTabState):
-        json_data = []
-        for row in state.last_query_results:
-            row_dict = {}
-            for col_idx, column_name in enumerate(state.last_column_names):
-                cell_value = row[col_idx] if col_idx < len(row) else None
-                if cell_value is None:
-                    row_dict[column_name] = None
-                elif isinstance(cell_value, bytes):
-                    try:
-                        row_dict[column_name] = cell_value.decode(
-                            "utf-8", errors="replace"
-                        )
-                    except Exception:
-                        row_dict[column_name] = str(cell_value)
-                else:
-                    row_dict[column_name] = cell_value
-            json_data.append(row_dict)
-        return json_data
+        def failed(error):
+            if self.status_callback:
+                self.status_callback(f"Error saving JSON file: {error}", True)
+
+        if self.async_worker:
+            if self.status_callback:
+                self.status_callback("Saving query results…", False)
+            self.async_worker.run_async(
+                task=lambda: result.export_json(file_path),
+                on_done=saved,
+                on_error=failed,
+            )
+        else:
+            try:
+                result.export_json(file_path)
+                saved(None)
+            except Exception as error:
+                failed(error)
 
     # ------------------------------------------------------------------
     # Helpers (shared with QueryInterface logic)

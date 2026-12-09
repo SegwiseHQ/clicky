@@ -10,75 +10,140 @@ The main render loop must call process_pending() every frame to drain the queue.
 import queue
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Hashable
+from concurrent.futures import Future
 from typing import Any
 
 
 class AsyncWorker:
-    """Runs tasks on daemon threads and delivers results to the main thread via a queue.
+    """Run database tasks on reusable daemon workers and deliver results to the UI.
 
-    Usage:
-        worker = AsyncWorker()
-
-        # In each frame of the render loop:
-        worker.process_pending()
-
-        # To run a blocking task without freezing the UI:
-        worker.run_async(
-            task=lambda: db.execute_query(sql),
-            on_done=lambda result: build_table_ui(result),
-            on_error=lambda e: show_error(str(e)),
-        )
+    Reserve a separate worker for connection and metadata requests so they can
+    start even while every query worker is busy.
     """
 
-    def __init__(self):
+    def __init__(self, *, max_workers: int = 5, max_pending: int = 16):
+        if max_workers < 1 or max_pending < 1:
+            raise ValueError("Worker and pending task limits must be positive")
         self._ui_queue: queue.SimpleQueue = queue.SimpleQueue()
+        self._queries: dict[Hashable, tuple[Future[Any], Callable[[], None]]] = {}
+        self._control: dict[Hashable, tuple[Future[Any], Callable[[], None]]] = {}
+        self._running_queries: set[Hashable] = set()
+        self._condition = threading.Condition()
+        self._max_workers = max_workers
+        self._max_pending = max_pending
+        self._started = False
+        self._closed = False
         self._active = 0
-        self._lock = threading.Lock()
 
     @property
     def is_busy(self) -> bool:
-        """True if any background task is currently running."""
-        with self._lock:
-            return self._active > 0
+        """True if a background task is running or queued."""
+        with self._condition:
+            return bool(self._active or self._queries or self._control)
 
     def run_async(
         self,
         task: Callable[[], Any],
-        on_done: Callable[[Any], None] = None,
-        on_error: Callable[[Exception], None] = None,
-    ) -> threading.Thread:
-        """Submit a task to run on a daemon background thread.
+        on_done: Callable[[Any], None] | None = None,
+        on_error: Callable[[Exception], None] | None = None,
+        *,
+        control: bool = False,
+        key: Hashable | None = None,
+    ) -> Future[Any]:
+        """Queue a task and deliver its callbacks through process_pending().
 
-        on_done(result) and on_error(exception) are enqueued and will be
-        called on the main thread during the next process_pending() call.
-
-        Args:
-            task: Callable that runs on the background thread (no UI calls allowed).
-            on_done: Called on main thread with the task's return value.
-            on_error: Called on main thread with the exception if task raises.
-
-        Returns:
-            The started background Thread.
+        A key can have one running task and one queued task. Resubmitting the
+        key replaces its queued task. A full queue reports an error without
+        blocking the caller.
         """
-        with self._lock:
-            self._active += 1
+        future: Future[Any] = Future()
 
-        def _worker():
+        def run():
+            if not future.set_running_or_notify_cancel():
+                return
             try:
                 result = task()
+            except BaseException as exc:
+                if on_error is not None and isinstance(exc, Exception):
+                    self.post_ui(lambda e=exc: on_error(e))
+                future.set_exception(exc)
+            else:
                 if on_done is not None:
                     self.post_ui(lambda r=result: on_done(r))
-            except Exception as exc:
-                if on_error is not None:
-                    self.post_ui(lambda e=exc: on_error(e))
-            finally:
-                with self._lock:
-                    self._active -= 1
+                future.set_result(result)
 
-        t = threading.Thread(target=_worker, daemon=True)
-        t.start()
-        return t
+        pending = self._control if control else self._queries
+        key = object() if key is None else key
+        with self._condition:
+            if self._closed:
+                raise RuntimeError("The background worker pool is closed")
+            previous = pending.get(key)
+            if previous is None and len(pending) >= self._max_pending:
+                error = RuntimeError("Too many requests are queued. Try again shortly.")
+                if on_error is not None:
+                    self.post_ui(lambda: on_error(error))
+                future.set_exception(error)
+                return future
+
+            pending[key] = (future, run)
+            if not self._started:
+                self._started = True
+                for index in range(self._max_workers):
+                    self._start_worker(
+                        self._queries,
+                        self._running_queries,
+                        f"clicky-query-{index + 1}",
+                    )
+                self._start_worker(self._control, set(), "clicky-connection")
+            self._condition.notify_all()
+
+        if previous is not None:
+            previous[0].cancel()
+        return future
+
+    def _start_worker(self, pending, running, name: str) -> None:
+        def work():
+            while True:
+                with self._condition:
+                    while True:
+                        if self._closed:
+                            return
+                        key = next((key for key in pending if key not in running), None)
+                        if key is not None:
+                            break
+                        self._condition.wait()
+                    run = pending.pop(key)[1]
+                    running.add(key)
+                    self._active += 1
+                try:
+                    run()
+                finally:
+                    with self._condition:
+                        running.remove(key)
+                        self._active -= 1
+                        self._condition.notify_all()
+                    del run
+
+        threading.Thread(target=work, name=name, daemon=True).start()
+
+    def cancel_pending(self, key: Hashable) -> None:
+        """Remove a queued query when the tab that submitted it closes."""
+        with self._condition:
+            job = self._queries.pop(key, None)
+        if job is not None:
+            job[0].cancel()
+
+    def shutdown(self) -> None:
+        """Drop queued work and let any running daemon workers finish."""
+        with self._condition:
+            self._closed = True
+            jobs = [*self._queries.values(), *self._control.values()]
+            self._queries.clear()
+            self._control.clear()
+            self._condition.notify_all()
+        for future, _ in jobs:
+            future.cancel()
 
     def post_ui(self, callback: Callable[[], Any]) -> None:
         """Schedule a callback for the next available main-thread frame budget."""

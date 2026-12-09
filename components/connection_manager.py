@@ -171,6 +171,7 @@ class ConnectionManager:
                 ),
                 on_done=self._on_connect_done,
                 on_error=self._on_connect_error,
+                control=True,
             )
         else:
             # Synchronous fallback
@@ -286,6 +287,7 @@ class ConnectionManager:
                 ),
                 on_done=self._on_test_done,
                 on_error=self._on_test_error,
+                control=True,
             )
         else:
             success, message = self.db_manager.test_credentials(
