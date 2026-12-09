@@ -19,13 +19,15 @@ def test_fetch_data_reuses_query_result_metadata():
     explorer = DataExplorer.__new__(DataExplorer)
     explorer.db_manager = db_manager
 
-    payload = explorer._fetch_data_task("SELECT * FROM events", "events")
+    payload = explorer._fetch_data_task("SELECT * FROM events", db_manager.client)
 
     assert payload == (
         result,
         {"id": "UInt64", "payload": "Nullable(String)"},
     )
-    db_manager.execute_query.assert_called_once_with("SELECT * FROM events")
+    db_manager.execute_query.assert_called_once_with(
+        "SELECT * FROM events", expected_client=db_manager.client
+    )
     db_manager.get_table_columns.assert_not_called()
 
 

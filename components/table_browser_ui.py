@@ -153,7 +153,8 @@ class TableBrowserUI:
         search_query = (app_data or "").strip().lower()
         delete_item("tables_list", children_only=True)
 
-        if not self.db_manager.is_connected:
+        client = self.db_manager.client
+        if not self.db_manager.is_connected or client is None:
             self.show_saved_connections()
             return
 
@@ -191,7 +192,7 @@ class TableBrowserUI:
 
         if self.async_worker:
             self.async_worker.run_async(
-                task=lambda: self.db_manager.get_tables(),
+                task=lambda: self.db_manager.get_tables(expected_client=client),
                 on_done=lambda tables: self._on_tables_loaded(
                     tables,
                     seq,
@@ -202,6 +203,8 @@ class TableBrowserUI:
                     scroll_y,
                 ),
                 on_error=lambda e: self._on_get_tables_error(e, seq),
+                control=True,
+                key="table-list",
             )
         else:
             # Synchronous fallback

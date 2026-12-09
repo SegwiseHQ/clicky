@@ -3,6 +3,7 @@
 import re
 import threading
 import traceback
+from contextlib import contextmanager
 
 import clickhouse_connect
 
@@ -17,18 +18,15 @@ CLICKHOUSE_CA_CERT = "certifi"
 
 
 class DatabaseManager:
-    """Manages ClickHouse database connections.
-
-    clickhouse_connect clients are not thread-safe; all calls are serialised
-    with a threading.Lock so that multiple background threads cannot issue
-    concurrent requests on the same HTTP connection.
-    """
+    """Manage a sessionless client shared by Explorer and metadata requests."""
 
     def __init__(self):
         self.client: clickhouse_connect.Client | None = None
         self.is_connected = False
         self.connection_info = {}
-        self._lock = threading.Lock()  # serialise all DB access
+        self._lock = threading.Lock()
+        self._connect_attempt: object | None = None
+        self._client_users: dict[clickhouse_connect.Client, int] = {}
 
     def connect(
         self,
@@ -57,64 +55,61 @@ class DatabaseManager:
         Returns:
             tuple: (success: bool, message: str)
         """
+        if not all([host, str(port), username, database]):
+            return False, "All fields except password must be filled"
+        try:
+            port = int(port)
+        except ValueError:
+            return False, f"Port must be a number, got: {port}"
+
+        attempt = object()
         with self._lock:
-            new_client = None
-            previous_client = None
-            try:
-                # Validate inputs
-                if not all([host, str(port), username, database]):
-                    return False, "All fields except password must be filled"
+            self._connect_attempt = attempt
 
-                # Validate port
-                try:
-                    port = int(port)
-                except ValueError:
-                    return False, f"Port must be a number, got: {port}"
+        candidate = None
+        connection_info = {}
+        try:
+            candidate = clickhouse_connect.get_client(
+                host=host,
+                port=port,
+                username=username,
+                password=password,
+                database=database,
+                secure=True,
+                ca_cert=CLICKHOUSE_CA_CERT,
+                autogenerate_session_id=False,
+                connect_timeout=connect_timeout,
+                send_receive_timeout=send_receive_timeout,
+                query_retries=query_retries,
+            )
+            candidate.query("SELECT 1")
+            connection_info = {
+                "host": host,
+                "port": port,
+                "username": username,
+                "database": database,
+            }
+            message = f"Connected successfully to {host}:{port}"
+        except Exception as e:
+            self._close_client(candidate)
+            candidate = None
+            message = (
+                f"Connection failed:\nError type: {type(e).__name__}\n"
+                f"Error message: {e}\nDetails:\n{traceback.format_exc()}"
+            )
 
-                # Create client
-                previous_client = self.client
-                new_client = clickhouse_connect.get_client(
-                    host=host,
-                    port=port,
-                    username=username,
-                    password=password,
-                    database=database,
-                    secure=True,
-                    ca_cert=CLICKHOUSE_CA_CERT,
-                    connect_timeout=connect_timeout,
-                    send_receive_timeout=send_receive_timeout,
-                    query_retries=query_retries,
-                )
+        with self._lock:
+            current_attempt = self._connect_attempt is attempt
+            retired = (
+                self._replace_client(candidate, connection_info)
+                if current_attempt
+                else candidate
+            )
 
-                # Test connection
-                new_client.query("SELECT 1")
-
-                # Store connection info
-                self.client = new_client
-                self.connection_info = {
-                    "host": host,
-                    "port": port,
-                    "username": username,
-                    "database": database,
-                }
-                self.is_connected = True
-                if previous_client is not None and previous_client is not new_client:
-                    self._close_client(previous_client)
-
-                return True, f"Connected successfully to {host}:{port}"
-
-            except Exception as e:
-                self._close_client(new_client)
-                if previous_client is not new_client:
-                    self._close_client(previous_client)
-                self.client = None
-                self.is_connected = False
-                self.connection_info = {}
-                error_msg = "Connection failed:\n"
-                error_msg += f"Error type: {type(e).__name__}\n"
-                error_msg += f"Error message: {str(e)}\n"
-                error_msg += f"Details:\n{traceback.format_exc()}"
-                return False, error_msg
+        self._close_client(retired)
+        if not current_attempt:
+            return False, "Connection attempt was superseded"
+        return candidate is not None, message
 
     def test_credentials(
         self,
@@ -143,64 +138,90 @@ class DatabaseManager:
         Returns:
             tuple: (success: bool, message: str)
         """
-        with self._lock:
-            test_client = None
+        test_client = None
+        try:
+            # Validate inputs
+            if not all([host, str(port), username, database]):
+                return False, "All fields except password must be filled"
+
+            # Validate port
             try:
-                # Validate inputs
-                if not all([host, str(port), username, database]):
-                    return False, "All fields except password must be filled"
+                port = int(port)
+            except ValueError:
+                return False, f"Port must be a number, got: {port}"
 
-                # Validate port
-                try:
-                    port = int(port)
-                except ValueError:
-                    return False, f"Port must be a number, got: {port}"
+            # Create temporary client for testing
+            test_client = clickhouse_connect.get_client(
+                host=host,
+                port=port,
+                username=username,
+                password=password,
+                database=database,
+                secure=True,
+                ca_cert=CLICKHOUSE_CA_CERT,
+                connect_timeout=connect_timeout,
+                send_receive_timeout=send_receive_timeout,
+                query_retries=query_retries,
+            )
 
-                # Create temporary client for testing
-                test_client = clickhouse_connect.get_client(
-                    host=host,
-                    port=port,
-                    username=username,
-                    password=password,
-                    database=database,
-                    secure=True,
-                    ca_cert=CLICKHOUSE_CA_CERT,
-                    connect_timeout=connect_timeout,
-                    send_receive_timeout=send_receive_timeout,
-                    query_retries=query_retries,
-                )
+            # Test connection
+            test_client.query("SELECT 1")
 
-                # Test connection
-                test_client.query("SELECT 1")
+            return True, f"Credentials are valid for {host}:{port}"
 
-                return True, f"Credentials are valid for {host}:{port}"
-
-            except Exception as e:
-                error_msg = "Credential test failed:\n"
-                error_msg += f"Error type: {type(e).__name__}\n"
-                error_msg += f"Error message: {str(e)}\n"
-                error_msg += f"Details:\n{traceback.format_exc()}"
-                return False, error_msg
-            finally:
-                self._close_client(test_client)
+        except Exception as e:
+            error_msg = "Credential test failed:\n"
+            error_msg += f"Error type: {type(e).__name__}\n"
+            error_msg += f"Error message: {str(e)}\n"
+            error_msg += f"Details:\n{traceback.format_exc()}"
+            return False, error_msg
+        finally:
+            self._close_client(test_client)
 
     def disconnect(self) -> str:
-        """
-        Disconnect from database.
+        """Detach immediately and close the client once its last query exits."""
+        with self._lock:
+            self._connect_attempt = None
+            was_connected = self.client is not None
+            retired = self._replace_client(None, {})
 
-        Returns:
-            str: Status message
-        """
+        self._close_client(retired)
+        if was_connected:
+            return "Disconnected from database"
+        return "Not connected to database"
+
+    def _replace_client(self, client, connection_info):
+        """Replace the active client under the lock and return any idle old client."""
+        previous = self.client
+        self.client = client
+        self.is_connected = client is not None
+        self.connection_info = connection_info
+        if previous is not client and previous not in self._client_users:
+            return previous
+        return None
+
+    @contextmanager
+    def _use_client(self, expected_client=None):
         with self._lock:
             client = self.client
-            if not client:
-                return "Not connected to database"
-            self.client = None
-            self.is_connected = False
-            self.connection_info = {}
+            if expected_client is not None and client is not expected_client:
+                raise RuntimeError("The connection changed. Run the request again.")
+            if client is not None:
+                self._client_users[client] = self._client_users.get(client, 0) + 1
 
-        self._close_client(client)
-        return "Disconnected from database"
+        try:
+            yield client
+        finally:
+            if client is not None:
+                with self._lock:
+                    users = self._client_users[client] - 1
+                    if users:
+                        self._client_users[client] = users
+                    else:
+                        del self._client_users[client]
+                    retired = users == 0 and self.client is not client
+                if retired:
+                    self._close_client(client)
 
     @staticmethod
     def _close_client(client) -> None:
@@ -212,51 +233,38 @@ class DatabaseManager:
         except Exception:
             pass
 
-    def execute_query(self, query: str):
-        """
-        Execute a query and return results.
+    def execute_query(self, query: str, *, expected_client=None):
+        """Fetch all rows before releasing the connection used by this request."""
+        with self._use_client(expected_client) as client:
+            if client is None:
+                raise RuntimeError("Not connected to database")
+            result = client.query(query)
+            # ClickHouse Connect may defer reading remaining blocks until this access.
+            _ = result.result_rows
+            return result
 
-        Args:
-            query: SQL query string
-
-        Returns:
-            Query result object or None if error
-        """
-        with self._lock:
-            if not self.client:
-                raise Exception("Not connected to database")
-            return self.client.query(query)
-
-    def get_tables(self) -> list[str]:
-        """Get list of all tables in the database."""
-        with self._lock:
-            if not self.client:
-                return []
-            try:
-                result = self.client.query("SHOW TABLES")
-                return [str(row[0]) for row in result.result_rows]
-            except Exception:
-                return []
+    def get_tables(self, *, expected_client=None) -> list[str]:
+        """Get the table list for the connection that requested it."""
+        with self._use_client(expected_client) as client:
+            if client is not None:
+                try:
+                    result = client.query("SHOW TABLES")
+                    return [str(row[0]) for row in result.result_rows]
+                except Exception:
+                    pass
+        return []
 
     def get_table_columns(self, table_name: str) -> list[tuple[str, str]]:
-        """
-        Get column information for a table.
-
-        Args:
-            table_name: Name of the table
-
-        Returns:
-            List of (column_name, column_type) tuples
-        """
-        with self._lock:
-            if not self.client:
-                return []
-            try:
-                query = f"DESCRIBE TABLE `{table_name.strip()}`"
-                result = self.client.query(query)
-                return [(str(row[0]), str(row[1])) for row in result.result_rows]
-            except Exception:
-                return []
+        """Get column names and types for a table."""
+        with self._use_client() as client:
+            if client is not None:
+                try:
+                    query = f"DESCRIBE TABLE `{table_name.strip()}`"
+                    result = client.query(query)
+                    return [(str(row[0]), str(row[1])) for row in result.result_rows]
+                except Exception:
+                    pass
+        return []
 
 
 class ConnectionPool:
@@ -269,6 +277,7 @@ class ConnectionPool:
     def __init__(self):
         self._credentials: dict | None = None
         self._clients: dict[int, object] = {}
+        self._tab_tokens: dict[int, object] = {}
         self._lock = threading.Lock()
 
     def configure(self, credentials: dict | None) -> None:
@@ -279,25 +288,36 @@ class ConnectionPool:
                 return
             clients = list(self._clients.values())
             self._clients.clear()
+            self._tab_tokens.clear()
             self._credentials = credentials
 
         for client in clients:
-            try:
-                client.close()
-            except Exception:
-                pass
+            DatabaseManager._close_client(client)
 
     @property
     def is_configured(self) -> bool:
         return self._credentials is not None
 
-    def get_or_create_client(self, tab_id: int):
-        """Return the cached client for tab_id, creating one if needed."""
+    def prepare_query(self, tab_id: int) -> object:
+        """Bind a queued query to the tab and connection active at submission."""
         with self._lock:
+            if not self._credentials:
+                raise RuntimeError("Connection pool is not configured")
+            return self._tab_tokens.setdefault(tab_id, object())
+
+    def is_current(self, tab_id: int, token: object) -> bool:
+        with self._lock:
+            return self._tab_tokens.get(tab_id) is token
+
+    def get_or_create_client(self, tab_id: int, *, token: object | None = None):
+        """Return the cached client for tab_id, creating one if needed."""
+        if token is None:
+            token = self.prepare_query(tab_id)
+        with self._lock:
+            if self._tab_tokens.get(tab_id) is not token:
+                raise RuntimeError("The connection changed. Run the query again.")
             if tab_id in self._clients:
                 return self._clients[tab_id]
-            if not self._credentials:
-                raise Exception("Connection pool is not configured")
             creds = dict(self._credentials)  # snapshot before releasing lock
 
         client = clickhouse_connect.get_client(
@@ -316,24 +336,31 @@ class ConnectionPool:
         )
 
         with self._lock:
-            existing_client = self._clients.get(tab_id)
-            if existing_client is None:
-                self._clients[tab_id] = client
-                return client
+            is_current = self._tab_tokens.get(tab_id) is token
+            if is_current:
+                existing_client = self._clients.setdefault(tab_id, client)
+                if existing_client is client:
+                    return client
 
-        # Another worker won the creation race for this tab. Keep the cached
-        # connection and release the redundant HTTP client immediately.
-        try:
-            client.close()
-        except Exception:
-            pass
+        DatabaseManager._close_client(client)
+        if not is_current:
+            raise RuntimeError("The connection changed. Run the query again.")
         return existing_client
 
-    def execute_query(self, tab_id: int, query: str):
+    def execute_query(
+        self,
+        tab_id: int,
+        query: str,
+        *,
+        token: object | None = None,
+        streaming: bool = False,
+    ):
         """Execute a query, refreshing once if its connection reports unknown table."""
-        client = self.get_or_create_client(tab_id)
+        if token is None:
+            token = self.prepare_query(tab_id)
+        client = self.get_or_create_client(tab_id, token=token)
         try:
-            return client.query(query)
+            result = client.query(query)
         except Exception as error:
             if not self._is_unknown_table_error(error):
                 raise
@@ -342,32 +369,35 @@ class ConnectionPool:
             # long-lived client can remain attached to a server that has not yet
             # observed the new table name, even though the explorer's connection
             # already has.  Recreate this tab's client and retry exactly once.
-            self.release(tab_id)
-            refreshed_client = self.get_or_create_client(tab_id)
-            return refreshed_client.query(query)
+            with self._lock:
+                stale_client = None
+                if self._clients.get(tab_id) is client:
+                    stale_client = self._clients.pop(tab_id)
+            DatabaseManager._close_client(stale_client)
+            refreshed_client = self.get_or_create_client(tab_id, token=token)
+            result = refreshed_client.query(query)
+
+        if not streaming:
+            _ = result.result_rows
+        return result
 
     def release(self, tab_id: int) -> None:
         """Close and remove the client for a closed or stale tab."""
         with self._lock:
+            self._tab_tokens.pop(tab_id, None)
             client = self._clients.pop(tab_id, None)
 
-        if client is not None:
-            try:
-                client.close()
-            except Exception:
-                pass
+        DatabaseManager._close_client(client)
 
     def close_all(self) -> None:
         """Close every per-tab client."""
         with self._lock:
             clients = list(self._clients.values())
             self._clients.clear()
+            self._tab_tokens.clear()
 
         for client in clients:
-            try:
-                client.close()
-            except Exception:
-                pass
+            DatabaseManager._close_client(client)
 
     @staticmethod
     def _is_unknown_table_error(error: Exception) -> bool:

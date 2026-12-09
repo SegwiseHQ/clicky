@@ -208,7 +208,8 @@ class DataExplorer:
 
     def refresh_data(self, status_callback=None):
         """Refresh data in the data explorer with current filters (non-blocking)."""
-        if not self.db_manager.is_connected or not self.current_table:
+        client = self.db_manager.client
+        if client is None or not self.current_table:
             return
 
         self._last_status_callback = status_callback
@@ -244,21 +245,20 @@ class DataExplorer:
                 color=(100, 150, 255),
             )
 
-        table_name = self.current_table
-
         if self.async_worker:
             self.async_worker.run_async(
-                task=lambda: self._fetch_data_task(query, table_name),
-                on_done=lambda result: self._on_data_ready(
-                    result, seq, status_callback
+                task=lambda: self._fetch_data_task(query, client),
+                on_done=lambda result: self._finish_refresh(
+                    result, client, seq, status_callback
                 ),
                 on_error=lambda e: self._on_data_error(e, seq, status_callback),
+                key=self.main_table_tag,
             )
         else:
             # Synchronous fallback
             try:
-                result = self._fetch_data_task(query, table_name)
-                self._on_data_ready(result, seq, status_callback)
+                result = self._fetch_data_task(query, client)
+                self._finish_refresh(result, client, seq, status_callback)
             except Exception as e:
                 self._on_data_error(e, seq, status_callback)
 
@@ -266,14 +266,30 @@ class DataExplorer:
     # Background task (runs on worker thread — NO DearPyGUI calls here)
     # ------------------------------------------------------------------
 
-    def _fetch_data_task(self, query: str, table_name: str):
+    def _fetch_data_task(self, query: str, client):
         """Run in background thread and reuse metadata returned with the query."""
-        result = self.db_manager.execute_query(query)
+        result = self.db_manager.execute_query(query, expected_client=client)
         return result, get_result_column_types(result)
+
+    def cancel_refresh(self):
+        """Drop the queued refresh and ignore any response from a closed tab."""
+        self._refresh_seq += 1
+        self._render_generation += 1
+        if self.async_worker:
+            self.async_worker.cancel_pending(self.main_table_tag)
 
     # ------------------------------------------------------------------
     # Main-thread callbacks (called via AsyncWorker queue)
     # ------------------------------------------------------------------
+
+    def _finish_refresh(self, payload, client, seq: int, status_callback=None):
+        if self.db_manager.client is not client:
+            self._on_data_error(
+                RuntimeError("The connection changed. Refresh the table to load data."),
+                seq,
+            )
+            return
+        self._on_data_ready(payload, seq, status_callback)
 
     def _on_data_ready(self, payload, seq: int, status_callback=None):
         """Called on the main thread when data is ready."""
@@ -767,6 +783,7 @@ class TabbedExplorerInterface:
         state = self._tabs.pop(tab_id, None)
         if state is None:
             return
+        state.explorer.cancel_refresh()
         if does_item_exist(state.tab_tag):
             delete_item(state.tab_tag)
 

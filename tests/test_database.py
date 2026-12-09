@@ -8,7 +8,9 @@ for ClickHouse database connection management.
 import os
 import sys
 import unittest
-from unittest.mock import MagicMock, Mock, patch
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
+from unittest.mock import MagicMock, Mock, PropertyMock, patch
 
 # Add the parent directory to the path so we can import database
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -79,6 +81,7 @@ class TestDatabaseManager(unittest.TestCase):
             database="default",
             secure=True,
             ca_cert="certifi",
+            autogenerate_session_id=False,
             connect_timeout=10,
             send_receive_timeout=30,
             query_retries=2,
@@ -118,6 +121,7 @@ class TestDatabaseManager(unittest.TestCase):
             database="default",
             secure=True,
             ca_cert="certifi",
+            autogenerate_session_id=False,
             connect_timeout=5,
             send_receive_timeout=60,
             query_retries=1,
@@ -350,6 +354,42 @@ class TestDatabaseManager(unittest.TestCase):
         # Assert
         self.assertEqual(tables, ["table1", "table2", "table3"])
         mock_client.query.assert_called_once_with("SHOW TABLES")
+
+    def test_metadata_and_disconnect_do_not_wait_for_an_explorer_result(self):
+        started, release = Event(), Event()
+        client = Mock()
+        slow_result = Mock()
+
+        def read_slow_rows():
+            started.set()
+            self.assertTrue(release.wait(3))
+            return [(1,)]
+
+        type(slow_result).result_rows = PropertyMock(side_effect=read_slow_rows)
+        client.query.side_effect = [slow_result, Mock(result_rows=[("events",)])]
+        self.db_manager.client = client
+        self.db_manager.is_connected = True
+
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            first = workers.submit(self.db_manager.execute_query, "SELECT 1")
+            try:
+                self.assertTrue(started.wait(2))
+                tables = workers.submit(
+                    self.db_manager.get_tables, expected_client=client
+                )
+                self.assertEqual(tables.result(timeout=2), ["events"])
+                disconnect = workers.submit(self.db_manager.disconnect)
+                self.assertEqual(
+                    disconnect.result(timeout=2), "Disconnected from database"
+                )
+                client.close.assert_not_called()
+            finally:
+                release.set()
+            self.assertIs(first.result(timeout=2), slow_result)
+
+        client.close.assert_called_once_with()
+        with self.assertRaisesRegex(RuntimeError, "connection changed"):
+            self.db_manager.execute_query("SELECT 2", expected_client=client)
 
     def test_get_tables_not_connected(self):
         """Test table retrieval when not connected."""
@@ -591,6 +631,29 @@ class TestConnectionPool(unittest.TestCase):
 
         self.assertIs(result, cached_client)
         redundant_client.close.assert_called_once_with()
+
+    @patch.object(database, "clickhouse_connect")
+    def test_client_creation_cannot_repopulate_cache_after_reconfigure(
+        self, mock_clickhouse_connect
+    ):
+        old_client = Mock()
+        old_token = self.pool.prepare_query(5)
+
+        def create_client(**kwargs):
+            self.pool.configure(dict(self.pool._credentials, host="other-host"))
+            return old_client
+
+        mock_clickhouse_connect.get_client.side_effect = create_client
+
+        with self.assertRaisesRegex(RuntimeError, "connection changed"):
+            self.pool.execute_query(5, "SELECT 1", token=old_token)
+        old_client.close.assert_called_once_with()
+        old_client.query.assert_not_called()
+        self.assertNotIn(5, self.pool._clients)
+
+        with self.assertRaisesRegex(RuntimeError, "connection changed"):
+            self.pool.execute_query(5, "SELECT 1", token=old_token)
+        self.assertEqual(mock_clickhouse_connect.get_client.call_count, 1)
 
     @patch.object(database, "clickhouse_connect")
     def test_close_all_closes_every_client(self, mock_clickhouse_connect):

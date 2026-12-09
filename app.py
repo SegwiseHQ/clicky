@@ -39,7 +39,7 @@ class ClickHouseClientApp:
         self.theme_manager = ThemeManager()
         self.theme_manager.apply_global_theme()
 
-        # Async worker — runs DB tasks on background threads, posts UI callbacks to main thread
+        # Reusable database workers deliver UI callbacks to the render loop.
         self.async_worker = AsyncWorker()
 
         # Components
@@ -162,17 +162,18 @@ class ClickHouseClientApp:
 
         # Manual render loop: process async UI callbacks each frame so background
         # threads can safely update the UI without thread-safety issues.
-        while is_dearpygui_running():
-            # Keep expensive result-grid callbacks within a small per-frame budget.
-            self.async_worker.process_pending()
-            self.table_browser_ui.process_pending_filter()
-            self.table_browser_ui.process_pending_connection_notice()
-            self.ui_layout.splitter.update()
-            self.tabbed_query_interface.update_resize()
-            self.tabbed_query_interface.poll_closed_tabs()
-            self.tabbed_explorer.poll_closed_tabs()
-            render_dearpygui_frame()
-
-        self.connection_pool.close_all()
-        self.db_manager.disconnect()
-        destroy_context()
+        try:
+            while is_dearpygui_running():
+                self.async_worker.process_pending()
+                self.table_browser_ui.process_pending_filter()
+                self.table_browser_ui.process_pending_connection_notice()
+                self.ui_layout.splitter.update()
+                self.tabbed_query_interface.update_resize()
+                self.tabbed_query_interface.poll_closed_tabs()
+                self.tabbed_explorer.poll_closed_tabs()
+                render_dearpygui_frame()
+        finally:
+            self.async_worker.shutdown()
+            self.connection_pool.close_all()
+            self.db_manager.disconnect()
+            destroy_context()
